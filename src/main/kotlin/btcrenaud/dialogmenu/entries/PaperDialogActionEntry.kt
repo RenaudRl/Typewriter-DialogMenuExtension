@@ -1,6 +1,7 @@
 package btcrenaud.dialogmenu.entries
 
 import btcrenaud.dialogmenu.util.DialogMenuPlaceholder
+import btcrenaud.dialogmenu.util.InputRule
 import btcrenaud.dialogmenu.util.commandAction
 import com.typewritermc.core.books.pages.Colors
 import com.typewritermc.core.entries.Ref
@@ -17,6 +18,8 @@ import com.typewritermc.engine.paper.entry.entries.ConstVar
 import com.typewritermc.engine.paper.entry.entries.Var
 import com.typewritermc.engine.paper.entry.triggerEntriesFor
 import com.typewritermc.engine.paper.extensions.placeholderapi.parsePlaceholders
+import com.typewritermc.engine.paper.logger
+import com.typewritermc.engine.paper.plugin
 import com.typewritermc.engine.paper.utils.asMini
 import com.typewritermc.engine.paper.utils.item.Item
 import io.papermc.paper.dialog.Dialog
@@ -30,6 +33,8 @@ import io.papermc.paper.registry.data.dialog.input.TextDialogInput
 import io.papermc.paper.registry.data.dialog.type.DialogType
 import net.kyori.adventure.text.Component
 import net.kyori.adventure.text.event.ClickCallback
+import org.bukkit.entity.Player
+import java.time.Duration
 
 /** How the dialog window lays out its buttons. */
 enum class DialogDisplayType {
@@ -76,11 +81,22 @@ class PaperDialogActionEntry(
     val columns: Var<Int> = ConstVar(1),
     @Help("Window layout: button grid, yes/no confirmation, or single-button notice.")
     val dialogType: DialogDisplayType = DialogDisplayType.MULTI_ACTION,
-    @Help("What happens client-side after clicking a button.")
+    @Help("What happens client-side after clicking a button. With NONE the dialog stays open and its buttons can be clicked again.")
     val afterAction: DialogCloseBehaviour = DialogCloseBehaviour.CLOSE,
+    @Help("How long the buttons of an opened dialog stay clickable. Unused buttons are forgotten after this delay. 0 or less keeps the Adventure default of 12 hours.")
+    val buttonLifetime: Duration = Duration.ofMinutes(30),
 ) : ActionEntry {
     override fun ActionTrigger.execute() {
-        DialogMenuPlaceholder.enter(player, name)
+        val keepsOpen = afterAction == DialogCloseBehaviour.NONE
+        val clickOptions = ClickCallback.Options.builder()
+            .uses(if (keepsOpen) ClickCallback.UNLIMITED_USES else 1)
+            .lifetime(buttonLifetime.takeIf { it.isPositive } ?: ClickCallback.DEFAULT_LIFETIME)
+            .build()
+        val onClicked: (Player) -> Unit = if (keepsOpen) { _ -> } else DialogMenuPlaceholder::exit
+        val rules = mutableMapOf<String, InputRule>()
+        fun buttonAction(command: Var<String>, asOp: Var<Boolean>, onDone: (Player) -> Unit = onClicked) =
+            commandAction(command.get(player, context), asOp.get(player, context), rules, clickOptions, onDone)
+
         val title = (displayName.get(player, context).takeIf { it.isNotBlank() } ?: name)
             .parsePlaceholders(player)
             .asMini()
@@ -100,13 +116,12 @@ class PaperDialogActionEntry(
 
         val actions = mutableListOf<ActionButton>()
         val inputs = mutableListOf<DialogInput>()
-        val booleanValues = mutableMapOf<String, Pair<String, String>>()
         val interactionContext = context
 
         buttons.forEach { button ->
             when (button) {
                 is ActionButtonConfig -> {
-                    val action = commandAction(button.command.get(player, context), button.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+                    val action = buttonAction(button.command, button.asOp)
                     val label = button.label.get(player, context).parsePlaceholders(player).asMini()
                     val built = ActionButton.builder(label).action(action).build()
                     actions.add(built)
@@ -116,13 +131,13 @@ class PaperDialogActionEntry(
                     val action = DialogAction.customClick({ _, audience ->
                         val clicker = audience as? org.bukkit.entity.Player ?: return@customClick
                         refs.triggerEntriesFor(clicker, interactionContext)
-                        DialogMenuPlaceholder.exit(clicker)
-                    }, ClickCallback.Options.builder().uses(1).build())
+                        onClicked(clicker)
+                    }, clickOptions)
                     val label = button.label.get(player, context).parsePlaceholders(player).asMini()
                     actions.add(ActionButton.builder(label).action(action).build())
                 }
                 is TextInputButtonConfig -> {
-                    val action = commandAction(button.command.get(player, context), button.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+                    val action = buttonAction(button.command, button.asOp)
                     val label = button.buttonLabel.get(player, context).parsePlaceholders(player).asMini()
                     val btn = ActionButton.builder(label).action(action).build()
                     actions.add(btn)
@@ -135,25 +150,28 @@ class PaperDialogActionEntry(
                         } else null
                     }
 
+                    val key = button.key.get(player, context).ifBlank { DialogKey.INPUT.key }
+                    val maxLength = button.maxLength.get(player, context)
+                    rules[key] = InputRule.Text(maxLength)
                     inputs.add(
                         DialogInput.text(
-                            button.key.get(player, context).ifBlank { DialogKey.INPUT.key },
+                            key,
                             button.width.get(player, context),
                             button.label.get(player, context).parsePlaceholders(player).asMini(),
                             button.labelVisible.get(player, context),
                             button.initial.get(player, context),
-                            button.maxLength.get(player, context),
+                            maxLength,
                             multi
                         )
                     )
                 }
                 is BooleanButtonConfig -> {
-                    val key = button.key.get(player, context)
+                    val key = button.key.get(player, context).ifBlank { DialogKey.BOOLEAN.key }
                     val trueVal = button.onTrue.get(player, context).parsePlaceholders(player)
                     val falseVal = button.onFalse.get(player, context).parsePlaceholders(player)
-                    booleanValues[key] = trueVal to falseVal
+                    rules[key] = InputRule.Toggle(trueVal, falseVal)
 
-                    val action = commandAction(button.command.get(player, context), button.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+                    val action = buttonAction(button.command, button.asOp)
                     val label = button.buttonLabel.get(player, context).parsePlaceholders(player).asMini()
                     val btn = ActionButton.builder(label).action(action).build()
                     actions.add(btn)
@@ -169,7 +187,7 @@ class PaperDialogActionEntry(
                     )
                 }
                 is MultipleChoiceButtonConfig -> {
-                    val action = commandAction(button.command.get(player, context), button.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+                    val action = buttonAction(button.command, button.asOp)
                     val label = button.buttonLabel.get(player, context).parsePlaceholders(player).asMini()
                     val btn = ActionButton.builder(label).action(action).build()
                     actions.add(btn)
@@ -180,30 +198,39 @@ class PaperDialogActionEntry(
                         val clean = trimmed.removeSuffix("*")
                         SingleOptionDialogInput.OptionEntry.create(clean, Component.text(clean), initial)
                     }
+                    val key = button.key.get(player, context).ifBlank { DialogKey.CHOICE.key }
+                    rules[key] = InputRule.Choice(options.map { it.id() }.toSet())
                     inputs.add(
                         DialogInput.singleOption(
-                            button.key.get(player, context).ifBlank { DialogKey.CHOICE.key },
+                            key,
                             button.label.get(player, context).parsePlaceholders(player).asMini(),
                             options
                         ).build()
                     )
                 }
                 is NumberRangeButtonConfig -> {
-                    val action = commandAction(button.command.get(player, context), button.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+                    val key = button.key.get(player, context).ifBlank { DialogKey.VALUE.key }
+                    val start = button.start.get(player, context)
+                    val end = button.end.get(player, context)
+                    if (end <= start) {
+                        logger.warning("paper_dialog '$name': number range '$key' needs end > start (got $start..$end), slider skipped")
+                        return@forEach
+                    }
+
+                    rules[key] = InputRule.Range(start, end)
+                    val action = buttonAction(button.command, button.asOp)
                     val label = button.buttonLabel.get(player, context).parsePlaceholders(player).asMini()
                     val btn = ActionButton.builder(label).action(action).build()
                     actions.add(btn)
 
-                    val start = button.start.get(player, context).toFloat()
-                    val end = button.end.get(player, context).toFloat()
                     val builder = DialogInput.numberRange(
-                        button.key.get(player, context),
+                        key,
                         button.label.get(player, context).parsePlaceholders(player).asMini(),
-                        start,
-                        end
+                        start.toFloat(),
+                        end.toFloat()
                     ).labelFormat("options.generic_value")
                     val initial = button.initial.get(player, context)
-                    if (initial != Int.MIN_VALUE) builder.initial(initial.toFloat())
+                    if (initial != Int.MIN_VALUE) builder.initial(initial.coerceIn(start, end).toFloat())
                     val step = button.step.get(player, context)
                     if (step > 0) builder.step(step.toFloat())
                     inputs.add(builder.build())
@@ -214,7 +241,11 @@ class PaperDialogActionEntry(
         val buildExit = dialogType == DialogDisplayType.CONFIRMATION || showExitButton.get(player, context)
         val exit = if (buildExit) {
             val cfg = exitButton
-            val action = commandAction(cfg.command.get(player, context), cfg.asOp.get(player, context), booleanValues) { DialogMenuPlaceholder.exit(it) }
+            // The exit button leaves the dialog even when afterAction keeps it open.
+            val action = buttonAction(cfg.command, cfg.asOp) { clicker ->
+                DialogMenuPlaceholder.exit(clicker)
+                if (keepsOpen) clicker.scheduler.run(plugin, { _ -> clicker.closeDialog() }, null)
+            }
             ActionButton.builder(
                 cfg.label.get(player, context).parsePlaceholders(player).asMini()
             ).action(action).build()
@@ -248,6 +279,7 @@ class PaperDialogActionEntry(
                 .type(type)
         }
 
+        DialogMenuPlaceholder.enter(player, name)
         player.showDialog(dialog)
     }
 
